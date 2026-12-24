@@ -699,8 +699,10 @@ _Static_assert(WCONTINUED == 8, "WCONTINUED differs from PM_WAIT_WCONTINUED");
  * status PM encodes is already in the layout the W* macros read; it is stored
  * only when a child was actually reaped.
  *
- * There is no resource accounting, so a non-NULL rusage is zero-filled on
- * success: an honest "nothing measured" rather than the caller's stale bytes.
+ * There is no resource accounting, so a non-NULL rusage is zero-filled when a
+ * child was reaped: an honest "nothing measured" rather than the caller's
+ * stale bytes. Like the status, and as on Linux, it is left untouched when
+ * WNOHANG found nothing ready.
  */
 static long minixrs_wait4(int pid, int *status, int options,
                           struct rusage *ru)
@@ -716,10 +718,12 @@ static long minixrs_wait4(int pid, int *status, int options,
 	if (rc < 0)
 		return rc;
 
-	if (rc > 0 && status)
-		*status = get_i32(&m, PM_WAIT_STATUS_OFF);
-	if (ru)
-		__builtin_memset(ru, 0, sizeof *ru);
+	if (rc > 0) {
+		if (status)
+			*status = get_i32(&m, PM_WAIT_STATUS_OFF);
+		if (ru)
+			__builtin_memset(ru, 0, sizeof *ru);
+	}
 	return rc;
 }
 

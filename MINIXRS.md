@@ -173,7 +173,7 @@ svc #0
 | `getppid` | the same `PM_GETPID`; the parent's pid is in the reply payload |
 | `clone` | `PM_FORK`, only for `flags == SIGCHLD` and no stack (what `fork` and `vfork` pass); anything else `-ENOSYS` |
 | `execve` | `PM_EXEC` with the argument block built on the stack; a path not starting with `/` is `-ENOENT`; does not return on success |
-| `wait4` | `PM_WAIT`; a non-NULL `rusage` is zero-filled |
+| `wait4` | `PM_WAIT`; when a child is reaped the status is stored and a non-NULL `rusage` is zero-filled |
 | `kill` | `PM_KILL` |
 | `tkill` | `PM_GETPID` then `PM_KILL`, for the caller's own tid (`1`); any other tid `-ESRCH` |
 | `set_tid_address` | constant tid `1` |
@@ -204,8 +204,8 @@ flush completed that did not.
 ## Linux dependency inventory (re-derived against v1.2.6)
 
 musl references **341 distinct `SYS_*` numbers** across 297 call sites. The port
-implements six. That is viable only because of what the startup path does *not*
-do — each of the following was re-read in the v1.2.6 source, not assumed:
+implements twenty-one (the table above). That is viable only because of what the
+startup path does *not* do — each of the following was re-read in the v1.2.6 source, not assumed:
 
 | Fact | Consequence |
 |---|---|
@@ -218,12 +218,19 @@ do — each of the following was re-read in the v1.2.6 source, not assumed:
 
 Tiers of what remains, roughly by distance:
 
-- **Next up (minix.rs slice 5.8+):** `openat`, `read`, `close`, `lseek` — real
-  file I/O, once there is a filesystem server. These are already referenced by
-  code that links today; they simply answer `-ENOSYS`.
-- **Needs kernel work:** `mmap`/`munmap`/`brk` (minix.rs has `VM_MMAP`/`VM_BRK`
-  but no libc wiring), `futex` (no threads yet), signal delivery
-  (`rt_sigaction` and friends — minix.rs signals default-terminate).
+- **Done:** file I/O (`openat`, `read`, `readv`, `close`, `lseek`), memory
+  (`brk`, `mmap`, `munmap`) and processes (`getpid`, `getppid`, `clone` as
+  fork, `execve`, `wait4`, `kill`, `tkill`).
+- **Needs a server request first:** `pipe2` and `dup3` (and with `pipe2`,
+  `posix_spawn`, `system` and `popen` — but see the `__clone` warning under
+  "Linux traps that deliberately remain"), `fstat` and the rest of the
+  metadata calls, `fcntl`, a working directory (`chdir`, `getcwd`, relative
+  paths). These are referenced by code that links today; they simply answer
+  `-ENOSYS`.
+- **Needs kernel work:** `mprotect` and file-backed or fixed `mmap`, `futex`
+  and thread-creating `clone` (no threads yet), signal delivery
+  (`rt_sigaction`, `rt_sigprocmask` and friends — minix.rs signals take their
+  default disposition and nothing can install a handler).
 - **Wholly Linux, unlikely to ever be ported:** everything under `src/linux/`
   (`epoll`, `inotify`, `sendfile`, `prctl`, cgroup and namespace calls), plus
   `src/aio`, `src/mq`, and the netlink paths in `src/network`. These compile
