@@ -93,34 +93,89 @@ adds threads.
 
 ### Linux traps that deliberately remain
 
-Three assembly files still contain a raw Linux `svc`, and none is reachable
-today. Porting them would mean inventing a threading and signal-delivery model
-minix.rs does not have yet, so they are recorded rather than rewritten:
+Three assembly files still contain a raw Linux `svc`. Porting them would mean
+inventing a threading and signal-delivery model minix.rs does not have yet, so
+they are recorded rather than rewritten. **One of them is executed today.**
+Being linked into a program and being executed are different things, and the
+table keeps them apart:
 
-| File | Symbol | Becomes reachable when |
-|---|---|---|
-| `src/signal/aarch64/restore.s` | `__restore_rt` | signal handlers are delivered to user space |
-| `src/thread/aarch64/clone.s` | `__clone` | **`pipe2` stops answering `ENOSYS`** (through `posix_spawn`), or threads exist |
-| `src/thread/aarch64/__unmapself.s` | `__unmapself` | threads exist (teardown) |
+| File | Symbols | Linked when the program references | Is the `svc` executed today? |
+|---|---|---|---|
+| `src/thread/aarch64/clone.s` | `__clone` | `clone`, `pthread_create` (and `thrd_create`, `timer_create`, `mq_notify`, `aio_*`, `lio_listio`, which call it), `posix_spawn`, `posix_spawnp`, `system`, `popen`, `faccessat`, `euidaccess` | **Yes**, by `clone()` and `pthread_create`, which call `__clone` with nothing in front of it. Not by `posix_spawn` or `faccessat`: see below |
+| `src/signal/aarch64/restore.s` | `__restore`, `__restore_rt` | `sigaction` and whatever is built on it: `signal`, `sigset`, `sigignore`, `siginterrupt`, `system`, `posix_spawn`, `timer_create`, `pthread_cancel`, the `set*id` family | No. `sigaction` only takes the symbol's address; `rt_sigaction` answers `-ENOSYS`, and the kernel delivers no handler, so nothing ever returns through a restorer |
+| `src/thread/aarch64/__unmapself.s` | `__unmapself` | `pthread_create` | No. It runs when a detached thread exits, and no thread ever starts |
 
-There was a fourth, `src/process/aarch64/vfork.s`. It was reachable — any
-program calling `vfork` — and is deleted rather than recorded (see the delta
-contract above).
+There was a fourth, `src/process/aarch64/vfork.s`. Any program calling `vfork`
+executed it, and it is deleted rather than recorded (see the delta contract
+above).
 
-`__clone` is nearer than "when threads exist" suggests. `posix_spawn` calls it
-with `CLONE_VM | CLONE_VFORK`, and the only thing in its way today is the
-`pipe2` it issues first: that answers `-ENOSYS` and `posix_spawn` returns the
-error before it gets there. **The day `pipe2` gets a mapping, `clone.s` must be
-ported or `posix_spawn` must be routed around it in the same change** —
-`system` and `popen` are built on `posix_spawn`, so they follow it.
+#### What happens when `clone.s` traps
 
-Audit any linked binary with:
+`clone()` (`src/linux/clone.c`) and `pthread_create`
+(`src/thread/pthread_create.c`) reach `__clone`'s first `svc` in an ordinary
+single-threaded program. The kernel has one trap and reads it as an IPC call:
+`x0` is an endpoint, the low 32 bits of `x1` the primitive, `x2` the message
+pointer. At that `svc`, `clone.s` has put the clone flags in `x0` and the child
+stack, **aligned down to 16 bytes**, in `x1`. A multiple of 16 is never one of
+`SEND` / `RECEIVE` / `SENDREC` / `NOTIFY` / `SENDNB` (1–5), so the kernel's
+dispatcher answers `EBADCALL` without blocking and without reading a message.
+(If the low 32 bits are exactly 16 that is `SENDA`, which no user process's
+trap mask permits: `ETRAPDENIED` instead.)
+
+Kernel errnos are **negative on the wire** — `EBADCALL` is `-209`,
+`ETRAPDENIED` `-211` — and that is what comes back in `x0`. So both callers
+fail, and neither mistakes the answer for a pid or a thread:
+
+- `pthread_create` treats any negative result as failure: it unlinks the
+  half-built thread, unmaps its stack and returns `EAGAIN`. One thing is not
+  undone — the one-time "this process is threaded" setup it performs before
+  trying (`libc.threaded`), so stdio takes its stream locks from then on, with
+  nobody to contend for them.
+- `clone()` passes the result through `__syscall_ret`, whose window
+  `[-4095, -1]` it falls in: `-1`, with `errno` **209**. That is `EBADCALL`, a
+  minix.rs IPC errno no POSIX program knows; `strerror` calls it "No error
+  information".
+
+This is failing closed by the kernel's refusal of a malformed IPC call, not by
+anything the port decided. **Known and still open, not fixed here:** both should
+be refused inside libc — `ENOSYS` from `clone()`, `EAGAIN` from
+`pthread_create` without trapping at all — or `clone.s` ported. Until then the
+safety of this path rests on stack alignment and on the kernel's dispatcher,
+and a change to either must re-read this section.
+
+#### What keeps `posix_spawn` and `faccessat` off it
+
+`posix_spawn` calls `__clone` with `CLONE_VM | CLONE_VFORK`, and the only thing
+in its way today is the `pipe2` it issues first: that answers `-ENOSYS` and
+`posix_spawn` returns the error before it gets there. **The day `pipe2` gets a
+mapping, `clone.s` must be ported or `posix_spawn` must be routed around it in
+the same change** — `system` and `popen` are built on `posix_spawn`, so they
+follow it. (`popen` fails even earlier, on its own `pipe2`.) That change also
+has a stack to size: `posix_spawn` runs its child on a `1024 + PATH_MAX` byte
+(5120) local array, and the port's `execve` puts a `PM_EXEC_ARGS_MAX` (4096)
+byte block on whatever stack it is called on.
+
+`faccessat` reaches `__clone` only with `AT_EACCESS` and a real uid that differs
+from the effective one. `getuid` and `geteuid` both answer `-ENOSYS` — the same
+bits — so they compare equal and it takes the plain-syscall path; `pipe2` would
+stop it next in any case.
+
+#### Auditing a binary
 
 ```sh
 llvm-objdump -d <binary> | awk '/^[0-9a-f]+ </{fn=$2} /\tsvc\t/{print fn, $0}'
 ```
 
-A single-threaded C program must show exactly **one** hit, in `__minixrs_ipc`.
+A program shows exactly **one** hit, in `__minixrs_ipc`, as long as it
+references nothing in the table's third column — which a program that sticks to
+stdio, files, `malloc`, `fork`, `vfork`, `execve`, `wait`, `kill`, `raise` and
+`abort` does not (`abort` issues `rt_sigaction` by number and never takes a
+restorer's address). Hits in `__clone`, `__restore_rt` or `__unmapself` mean
+one of those functions was linked, not that its `svc` runs: `system("true")`
+pulls in both `clone.s` and `restore.s` and executes neither. Only the
+`__clone` hit can execute, and only through the two callers above. These link
+sets are read off the archive members' undefined symbols, not off a
+disassembled program.
 
 **No Makefile change is needed** to build `src/minixrs/`: musl globs its source
 directories (`SRC_DIRS = $(addprefix $(srcdir)/,src/* …)` in the `Makefile`), so
@@ -234,8 +289,12 @@ Tiers of what remains, roughly by distance:
 - **Wholly Linux, unlikely to ever be ported:** everything under `src/linux/`
   (`epoll`, `inotify`, `sendfile`, `prctl`, cgroup and namespace calls), plus
   `src/aio`, `src/mq`, and the netlink paths in `src/network`. These compile
-  into `libc.a` and answer `-ENOSYS` if called; nothing links them in by
-  accident.
+  into `libc.a` and fail if called; nothing links them in by accident. Almost
+  all of them fail with `-ENOSYS` from the port's `default:` arm. The
+  exceptions are the ones that do not go through the port at all: `clone()`
+  (`src/linux/clone.c`) calls `__clone` and fails with `errno` 209, and
+  `src/aio` starts its worker with `pthread_create`, which fails with `EAGAIN`
+  — see "Linux traps that deliberately remain".
 
 ## The ELF brand
 

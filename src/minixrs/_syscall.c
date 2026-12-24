@@ -44,9 +44,10 @@
  *   - __set_thread_area walks libc.auxv to mask hwcap bits, so the auxv must be
  *     AT_NULL-terminated -- it is.
  *
- * So startup still issues exactly one syscall, set_tid_address, and none of
- * the arms below is reachable before main -- for a program whose PT_TLS, if it
- * has one, fits builtin_tls. A bigger one would reach the mmap arm. Then the file and memory paths (chunk 5):
+ * So startup still issues exactly one syscall, set_tid_address, and that arm
+ * is the only one below that runs before main -- for a program whose PT_TLS,
+ * if it has one, fits builtin_tls. A bigger one would reach the mmap arm too.
+ * Then the file and memory paths (chunk 5):
  *
  *   - __sys_open ORs O_LARGEFILE (0400000 on aarch64) into every open, and on
  *     aarch64 (no SYS_open) issues it as openat(AT_FDCWD, ...). VFS's O_KNOWN
