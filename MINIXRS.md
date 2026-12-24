@@ -53,10 +53,21 @@ rebases for free onto the next release. **The entire minix.rs footprint is:**
 | `src/minixrs/_syscall.c` | Linux syscall number → server IPC |
 | `src/minixrs/minixrs_internal.h` | Shared declarations for the two above |
 | `crt/crt1.c` | The 28-byte `.note.minixrs.ident` ELF brand |
+| `src/process/aarch64/vfork.s` | **Deleted**, so the generic `src/process/vfork.c` builds instead |
 | `MINIXRS.md` | This file |
 
 Nothing else. `git diff v1.2.6 --stat` should show exactly three modified files
-outside `src/minixrs/`.
+and one deleted file outside `src/minixrs/` and this file.
+
+### Why `vfork.s` is deleted
+
+Upstream's aarch64 `vfork` is assembly that loads `SYS_clone` into `x8` and
+executes `svc 0` itself — past `syscall_arch.h`, past the port, straight onto a
+trap the minix.rs kernel reads as an IPC. musl's build prefers an arch file over
+the generic one of the same name, so deleting it is the whole fix: the generic
+`src/process/vfork.c` is `syscall(SYS_clone, SIGCHLD, 0)`, which is exactly the
+call the port maps onto `PM_FORK`. `vfork` is therefore a `fork` — the parent
+is not suspended and nothing is shared — which POSIX permits.
 
 ### Why `syscall_cp.s` is in the delta
 
@@ -89,8 +100,19 @@ minix.rs does not have yet, so they are recorded rather than rewritten:
 | File | Symbol | Becomes reachable when |
 |---|---|---|
 | `src/signal/aarch64/restore.s` | `__restore_rt` | signal handlers are delivered to user space |
-| `src/thread/aarch64/clone.s` | `__clone` | threads exist |
+| `src/thread/aarch64/clone.s` | `__clone` | **`pipe2` stops answering `ENOSYS`** (through `posix_spawn`), or threads exist |
 | `src/thread/aarch64/__unmapself.s` | `__unmapself` | threads exist (teardown) |
+
+There was a fourth, `src/process/aarch64/vfork.s`. It was reachable — any
+program calling `vfork` — and is deleted rather than recorded (see the delta
+contract above).
+
+`__clone` is nearer than "when threads exist" suggests. `posix_spawn` calls it
+with `CLONE_VM | CLONE_VFORK`, and the only thing in its way today is the
+`pipe2` it issues first: that answers `-ENOSYS` and `posix_spawn` returns the
+error before it gets there. **The day `pipe2` gets a mapping, `clone.s` must be
+ported or `posix_spawn` must be routed around it in the same change** —
+`system` and `popen` are built on `posix_spawn`, so they follow it.
 
 Audit any linked binary with:
 
@@ -138,10 +160,36 @@ svc #0
 |---|---|
 | `writev` | one `VFS_WRITE` per iovec, counts summed; partial progress reported on a mid-loop error |
 | `write` | one `VFS_WRITE` |
+| `readv` | one `VFS_READ` per iovec, counts summed; stops at the first short read |
+| `read` | one `VFS_READ` |
+| `openat` | `VFS_OPEN`; `dirfd` and `mode` ignored, `O_LARGEFILE` stripped |
+| `close` | `VFS_CLOSE` |
+| `lseek` | `VFS_LSEEK`; the position comes back in the payload |
+| `brk` | `VM_BRK`, with Linux semantics: always a break, never an errno |
+| `mmap` | `VM_MMAP`, for `MAP_PRIVATE\|MAP_ANONYMOUS` without `MAP_FIXED` only; `prot` ignored; anything else `-ENOSYS` |
+| `munmap` | `VM_MUNMAP`, whole mappings only |
 | `exit_group`, `exit` | `PM_EXIT` (does not return) |
+| `getpid` | `PM_GETPID`; the pid is the reply's `m_type` |
+| `getppid` | the same `PM_GETPID`; the parent's pid is in the reply payload |
+| `clone` | `PM_FORK`, only for `flags == SIGCHLD` and no stack (what `fork` and `vfork` pass); anything else `-ENOSYS` |
+| `execve` | `PM_EXEC` with the argument block built on the stack; a path not starting with `/` is `-ENOENT`; does not return on success |
+| `wait4` | `PM_WAIT`; a non-NULL `rusage` is zero-filled |
+| `kill` | `PM_KILL` |
+| `tkill` | `PM_GETPID` then `PM_KILL`, for the caller's own tid (`1`); any other tid `-ESRCH` |
 | `set_tid_address` | constant tid `1` |
 | `ioctl` | `-ENOTTY` |
 | everything else | `-ENOSYS` |
+
+That is twenty-one syscalls. Two of the `-ENOSYS` answers are deliberate rather
+than merely pending: `rt_sigprocmask` (and `rt_sigaction`), which `_Fork`,
+`fork`, `raise` and `abort` call and whose result they ignore — there are no
+handlers, so there is no mask to keep — and `pipe2`, which is what stops
+`posix_spawn` short of `__clone` (see "Linux traps that deliberately remain").
+
+`execve` refuses a relative path itself because PM would not: PM reads a name
+without a leading `/` as a **boot-module name**, so `execve("worker", …)` passed
+through would replace the caller with the boot module `worker`. There is no
+working directory for a relative path to mean anything else.
 
 `ioctl` returning `-ENOTTY` is load-bearing rather than merely harmless:
 `__stdout_write` sets `f->lbf = -1` when `TIOCGWINSZ` fails, which makes stdout
