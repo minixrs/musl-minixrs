@@ -6,16 +6,29 @@
  * MINIX-style message round-trip to a user-space server.
  *
  * The mapped set is deliberately small: enough for a C program to print, open
- * and read a file, seek in it, and malloc. Each arm is a translation onto a
- * request that already exists, except lseek, which got its own:
+ * and read a file, seek in it, malloc, and make, replace, signal and collect
+ * processes. Each arm is a translation onto a server request:
  *
  *   writev, write, read, readv   VFS_WRITE / VFS_READ, one per buffer
  *   openat, close, lseek         VFS_OPEN / VFS_CLOSE / VFS_LSEEK
  *   brk, mmap, munmap            VM_BRK / VM_MMAP / VM_MUNMAP
  *   exit, exit_group             PM_EXIT
+ *   getpid, getppid              PM_GETPID (one request answers both)
+ *   clone                        PM_FORK, for fork's exact arguments only
+ *   execve                       PM_EXEC, with the argument block
+ *   wait4                        PM_WAIT
+ *   kill, tkill                  PM_KILL (tkill: the caller's own tid only)
  *   set_tid_address, ioctl       answered here, no IPC
  *
- * Everything else is -ENOSYS. The facts below were re-verified against the
+ * Everything else is -ENOSYS -- rt_sigprocmask DELIBERATELY among them: _Fork,
+ * fork, raise and abort all bracket their work with it (__block_all_sigs,
+ * __block_app_sigs, __restore_sigs) and ignore the result, and there is no
+ * signal mask to change, since no handler can be installed. It has no case
+ * because it needs none, not because it was overlooked. rt_sigaction likewise:
+ * abort resets SIGABRT's disposition with it and ignores the answer, and the
+ * default disposition is the only one there is.
+ *
+ * The facts below were re-verified against the
  * v1.2.6 source rather than assumed, since the whole wrapper set is short only
  * if they hold. Startup first (slice 5.6a):
  *
@@ -31,9 +44,10 @@
  *   - __set_thread_area walks libc.auxv to mask hwcap bits, so the auxv must be
  *     AT_NULL-terminated -- it is.
  *
- * So startup still issues exactly one syscall, set_tid_address, and none of
- * the arms below is reachable before main -- for a program whose PT_TLS, if it
- * has one, fits builtin_tls. A bigger one would reach the mmap arm. Then the file and memory paths (chunk 5):
+ * So startup still issues exactly one syscall, set_tid_address, and that arm
+ * is the only one below that runs before main -- for a program whose PT_TLS,
+ * if it has one, fits builtin_tls. A bigger one would reach the mmap arm too.
+ * Then the file and memory paths (chunk 5):
  *
  *   - __sys_open ORs O_LARGEFILE (0400000 on aarch64) into every open, and on
  *     aarch64 (no SYS_open) issues it as openat(AT_FDCWD, ...). VFS's O_KNOWN
@@ -96,11 +110,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 
 #include <minixrs/callnr.h>
 #include <minixrs/com.h>
@@ -135,6 +152,14 @@ static void put_u64(message *m, unsigned off, uint64_t v)
 static uint64_t get_u64(const message *m, unsigned off)
 {
 	uint64_t v;
+
+	__builtin_memcpy(&v, m->payload + off, sizeof v);
+	return v;
+}
+
+static int32_t get_i32(const message *m, unsigned off)
+{
+	int32_t v;
 
 	__builtin_memcpy(&v, m->payload + off, sizeof v);
 	return v;
@@ -511,6 +536,251 @@ _Noreturn static void minixrs_exit(int status)
 		__asm__ __volatile__ ("" ::: "memory");
 }
 
+/*
+ * The one thread's id: what the set_tid_address arm answers and musl stores in
+ * the thread struct, so what raise and abort hand to tkill.
+ */
+#define MINIXRS_TID 1
+
+/*
+ * One PM_GETPID round-trip: the caller's pid, or a negative errno. The reply
+ * also carries the parent's pid, which *ppid receives when the call succeeded
+ * and ppid is non-NULL.
+ */
+static long pm_getpid(int32_t *ppid)
+{
+	message m = { 0 };
+	long rc;
+
+	m.m_type = PM_GETPID;
+
+	rc = call(PM_EP, &m);
+	if (rc >= 0 && ppid)
+		*ppid = get_i32(&m, PM_GETPID_PPID_OFF);
+	return rc;
+}
+
+/* getpid(2), as PM_GETPID: the pid is the reply's m_type. */
+static long minixrs_getpid(void)
+{
+	return pm_getpid(0);
+}
+
+/* getppid(2), as the same PM_GETPID: the parent's pid rides in the payload. */
+static long minixrs_getppid(void)
+{
+	int32_t ppid = 0;
+	long rc = pm_getpid(&ppid);
+
+	return rc < 0 ? rc : ppid;
+}
+
+/*
+ * clone(2), as PM_FORK -- but only the clone that IS a fork: flags exactly
+ * SIGCHLD and no stack, which is what _Fork and the generic vfork.c pass on
+ * aarch64 (there is no SYS_fork). Anything else asks for a thread or a shared
+ * address space, and PM has neither: -ENOSYS.
+ *
+ * PM answers both halves of the one blocked SENDREC: the child's pid here in
+ * the parent, 0 in the child.
+ */
+static long minixrs_clone(unsigned long flags, uintptr_t stack)
+{
+	message m = { 0 };
+
+	if (flags != SIGCHLD || stack != 0)
+		return -ENOSYS;
+
+	m.m_type = PM_FORK;
+
+	return call(PM_EP, &m);
+}
+
+/*
+ * Append vec's strings, NUL included, to the block at buf[*len..], and count
+ * them. A NULL vector is an empty one. -E2BIG if a string would run past
+ * PM_EXEC_ARGS_MAX; the scan stops at that bound, so an unterminated string is
+ * not walked further than the block could hold anyway.
+ */
+static long exec_append(char *buf, size_t *len, char *const vec[],
+                        int32_t *count)
+{
+	size_t n = *len;
+	int32_t c = 0;
+
+	if (vec) {
+		for (; *vec; vec++, c++) {
+			const char *s = *vec;
+
+			do {
+				if (n == PM_EXEC_ARGS_MAX)
+					return -E2BIG;
+			} while ((buf[n++] = *s++));
+		}
+	}
+
+	*len = n;
+	*count = c;
+	return 0;
+}
+
+/*
+ * execve(2), as PM_EXEC.
+ *
+ * The path travels inline in the message. PM reads a leading '/' as "a file in
+ * the root filesystem" and ANYTHING ELSE AS A BOOT-MODULE NAME, so a relative
+ * path is refused here with ENOENT: there is no working directory for it to
+ * be relative to, and passed through, execve("worker", ...) would replace the
+ * caller with the boot module of that name. An empty path is ENOENT for the
+ * same test, which is also POSIX's answer.
+ *
+ * argv and envp travel as one block: argc NUL-terminated strings, then envc
+ * more, no pointers. The kernel copies it out of this process's memory through
+ * the copy engine, which answers EFAULT for a page VM has not faulted in yet
+ * (see the header comment, M15) -- so the block is built ON THE STACK, which is
+ * mapped eagerly, never on the heap. The strings themselves may live anywhere:
+ * copying them here is this process's own touch.
+ *
+ * argc == 0 is EINVAL here because it is EINVAL from the kernel, which wants
+ * an argv[0]; saying so before the round-trip keeps an empty block (length 0)
+ * from being read as the pre-argument-block request, which would succeed.
+ *
+ * A successful exec never replies: the SENDREC does not return, and this
+ * process resumes at the new image's entry point. A reply is a failure, and
+ * the old image carries on.
+ */
+static long minixrs_execve(const char *path, char *const argv[],
+                           char *const envp[])
+{
+	char buf[PM_EXEC_ARGS_MAX];
+	message m = { 0 };
+	size_t plen, len = 0;
+	int32_t argc, envc;
+	long rc;
+
+	if (!path)
+		return -EFAULT;
+	if (path[0] != '/')
+		return -ENOENT;
+	for (plen = 0; plen < PM_EXEC_PATH_MAX && path[plen]; plen++)
+		;
+	if (plen >= PM_EXEC_PATH_MAX)
+		return -ENAMETOOLONG;
+
+	if ((rc = exec_append(buf, &len, argv, &argc)))
+		return rc;
+	if ((rc = exec_append(buf, &len, envp, &envc)))
+		return rc;
+	if (argc == 0)
+		return -EINVAL;
+
+	m.m_type = PM_EXEC;
+	/* NUL-padded: the message is zeroed and plen < PM_EXEC_PATH_MAX. */
+	__builtin_memcpy(m.payload + PM_EXEC_PATH_OFF, path, plen);
+	put_u64(&m, PM_EXEC_ARGS_ADDR_OFF, (uint64_t)(uintptr_t)buf);
+	put_u64(&m, PM_EXEC_ARGS_LEN_OFF, (uint64_t)len);
+	put_i32(&m, PM_EXEC_ARGC_OFF, argc);
+	put_i32(&m, PM_EXEC_ENVC_OFF, envc);
+
+	return call(PM_EP, &m);
+}
+
+/* PM takes the option bits as they come, so they must be the same bits. */
+_Static_assert(WNOHANG == 1, "WNOHANG differs from PM_WAIT_WNOHANG");
+_Static_assert(WUNTRACED == 2, "WUNTRACED differs from PM_WAIT_WUNTRACED");
+_Static_assert(WCONTINUED == 8, "WCONTINUED differs from PM_WAIT_WCONTINUED");
+
+/*
+ * wait4(2), as PM_WAIT. waitpid arrives here too, through the cancellable
+ * path (syscall_cp.s).
+ *
+ * The reply's m_type is the reaped child's pid, 0 for WNOHANG with nothing
+ * ready, or a negative errno. PM does not reply at all while a matching child
+ * is alive and WNOHANG is absent, so the SENDREC blocks until one dies. The
+ * status PM encodes is already in the layout the W* macros read; it is stored
+ * only when a child was actually reaped.
+ *
+ * There is no resource accounting, so a non-NULL rusage is zero-filled when a
+ * child was reaped: an honest "nothing measured" rather than the caller's
+ * stale bytes. Like the status, and as on Linux, it is left untouched when
+ * WNOHANG found nothing ready.
+ */
+static long minixrs_wait4(int pid, int *status, int options,
+                          struct rusage *ru)
+{
+	message m = { 0 };
+	long rc;
+
+	m.m_type = PM_WAIT;
+	put_i32(&m, PM_WAIT_PID_OFF, pid);
+	put_i32(&m, PM_WAIT_OPTIONS_OFF, options);
+
+	rc = call(PM_EP, &m);
+	if (rc < 0)
+		return rc;
+
+	if (rc > 0) {
+		if (status)
+			*status = get_i32(&m, PM_WAIT_STATUS_OFF);
+		if (ru)
+			__builtin_memset(ru, 0, sizeof *ru);
+	}
+	return rc;
+}
+
+/*
+ * The signal numbers PM's disposition table keys on (kernel-shared::signal),
+ * pinned against <signal.h> so the two cannot drift silently: the eight PM
+ * ignores, and four that terminate and that libc or its callers raise by name.
+ */
+_Static_assert(SIGCHLD == 17, "SIGCHLD differs from kernel-shared::signal");
+_Static_assert(SIGCONT == 18, "SIGCONT differs from kernel-shared::signal");
+_Static_assert(SIGSTOP == 19, "SIGSTOP differs from kernel-shared::signal");
+_Static_assert(SIGTSTP == 20, "SIGTSTP differs from kernel-shared::signal");
+_Static_assert(SIGTTIN == 21, "SIGTTIN differs from kernel-shared::signal");
+_Static_assert(SIGTTOU == 22, "SIGTTOU differs from kernel-shared::signal");
+_Static_assert(SIGURG == 23, "SIGURG differs from kernel-shared::signal");
+_Static_assert(SIGWINCH == 28, "SIGWINCH differs from kernel-shared::signal");
+_Static_assert(SIGABRT == 6, "SIGABRT differs from kernel-shared::signal");
+_Static_assert(SIGKILL == 9, "SIGKILL differs from kernel-shared::signal");
+_Static_assert(SIGSEGV == 11, "SIGSEGV differs from kernel-shared::signal");
+_Static_assert(SIGTERM == 15, "SIGTERM differs from kernel-shared::signal");
+
+/*
+ * kill(2), as PM_KILL. PM judges everything -- the signal's range, the pid, the
+ * disposition -- so nothing is filtered here. A caller that kills itself gets
+ * no reply: the SENDREC never returns, exactly as in minixrs_exit.
+ */
+static long minixrs_kill(int pid, int sig)
+{
+	message m = { 0 };
+
+	m.m_type = PM_KILL;
+	put_i32(&m, PM_KILL_PID_OFF, pid);
+	put_i32(&m, PM_KILL_SIG_OFF, sig);
+
+	return call(PM_EP, &m);
+}
+
+/*
+ * tkill(2): raise and abort use it, always on the caller's own tid. With one
+ * thread per process "this thread" is "this process", so it is a PM_KILL on
+ * the caller's own pid, which PM has to be asked for. Any other tid names a
+ * thread that does not exist: -ESRCH.
+ */
+static long minixrs_tkill(int tid, int sig)
+{
+	long pid;
+
+	if (tid != MINIXRS_TID)
+		return -ESRCH;
+
+	pid = pm_getpid(0);
+	if (pid < 0)
+		return pid;
+	return minixrs_kill((int)pid, sig);
+}
+
 long __minixrs_syscall(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
@@ -553,10 +823,35 @@ long __minixrs_syscall(long n, long a, long b, long c, long d, long e, long f)
 		 * cannot see that from here. */
 		__builtin_unreachable();
 
+	case SYS_getpid:
+		return minixrs_getpid();
+
+	case SYS_getppid:
+		return minixrs_getppid();
+
+	case SYS_clone:
+		return minixrs_clone((unsigned long)a, (uintptr_t)b);
+
+	case SYS_execve:
+		return minixrs_execve((const char *)a, (char *const *)b,
+		                      (char *const *)c);
+
+	case SYS_wait4:
+		return minixrs_wait4((int)a, (int *)b, (int)c,
+		                     (struct rusage *)d);
+
+	case SYS_kill:
+		return minixrs_kill((int)a, (int)b);
+
+	case SYS_tkill:
+		return minixrs_tkill((int)a, (int)b);
+
 	/* No threads yet, so there is exactly one and its id is stable. musl
-	 * only stores this in the thread struct. */
+	 * stores this in the thread struct, and raise and abort hand it back
+	 * to tkill. _Fork re-issues the call in the child, which is one thread
+	 * again. */
 	case SYS_set_tid_address:
-		return 1;
+		return MINIXRS_TID;
 
 	/* Not a terminal as far as libc is concerned. See the header comment:
 	 * this is what makes stdout fully buffered. */
@@ -565,9 +860,15 @@ long __minixrs_syscall(long n, long a, long b, long c, long d, long e, long f)
 
 	/*
 	 * Everything else: mprotect, madvise, mremap, fcntl, ppoll, futex,
-	 * fstat... Each either has no server request behind it yet or is one
-	 * musl's callers already tolerate failing (see the header comment for
-	 * the malloc ones). -ENOSYS is the honest answer.
+	 * fstat, pipe2, dup3, rt_sigaction... Each either has no server request
+	 * behind it yet or is one musl's callers already tolerate failing (see
+	 * the header comment for the malloc ones). -ENOSYS is the honest answer.
+	 *
+	 * rt_sigprocmask is here ON PURPOSE, not by omission: _Fork, fork, raise
+	 * and abort call it and ignore the result (header comment). So is pipe2,
+	 * and that one is load-bearing: posix_spawn gives up when it fails, which
+	 * is all that keeps it from reaching __clone's raw Linux svc
+	 * (src/thread/aarch64/clone.s; see MINIXRS.md).
 	 */
 	default:
 		return -ENOSYS;
