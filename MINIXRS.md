@@ -55,9 +55,14 @@ rebases for free onto the next release. **The entire minix.rs footprint is:**
 | `crt/crt1.c` | The 28-byte `.note.minixrs.ident` ELF brand |
 | `src/process/aarch64/vfork.s` | **Deleted**, so the generic `src/process/vfork.c` builds instead |
 | `MINIXRS.md` | This file |
+| `.entire/settings.json`, `.entire/.gitignore` | Development tooling, not the port: the [Entire](https://entire.io) session-log config. Checkpoints go to a private repository, never to this one |
+| `.claude/settings.json` | Development tooling, not the port: the Claude Code hooks Entire installs |
 
 Nothing else. `git diff v1.2.6 --stat` should show exactly three modified files
-and one deleted file outside `src/minixrs/` and this file.
+and one deleted file outside `src/minixrs/`, this file and the three tooling
+files. Those three are not sources: no musl build rule reads them, so they
+change nothing in `libc.a` or the crt objects, and upstream has no file at
+either path for a rebase to collide with.
 
 ### Why `vfork.s` is deleted
 
@@ -217,9 +222,12 @@ svc #0
 | `write` | one `VFS_WRITE` |
 | `readv` | one `VFS_READ` per iovec, counts summed; stops at the first short read |
 | `read` | one `VFS_READ` |
-| `openat` | `VFS_OPEN`; `dirfd` and `mode` ignored, `O_LARGEFILE` stripped |
+| `openat` | `VFS_OPEN`; `dirfd` and `mode` ignored, `O_LARGEFILE` stripped; `O_CLOEXEC` honoured |
 | `close` | `VFS_CLOSE` |
 | `lseek` | `VFS_LSEEK`; the position comes back in the payload |
+| `dup` | `VFS_FCNTL` with `F_DUPFD` and argument 0 — the message `fcntl(fd, F_DUPFD, 0)` sends |
+| `dup3` | `VFS_DUP`, all three arguments passed through unchecked; `dup2` of two different descriptors arrives here as `dup3` with flags 0 (`dup2(fd, fd)` is an `F_GETFD` instead) |
+| `fcntl` | `VFS_FCNTL`, `cmd` and `arg` passed through; VFS answers `EBADF` for a descriptor that is not open, then `EINVAL` for a command it does not serve |
 | `brk` | `VM_BRK`, with Linux semantics: always a break, never an errno |
 | `mmap` | `VM_MMAP`, for `MAP_PRIVATE\|MAP_ANONYMOUS` without `MAP_FIXED` only; `prot` ignored; anything else `-ENOSYS` |
 | `munmap` | `VM_MUNMAP`, whole mappings only |
@@ -235,11 +243,33 @@ svc #0
 | `ioctl` | `-ENOTTY` |
 | everything else | `-ENOSYS` |
 
-That is twenty-one syscalls. Two of the `-ENOSYS` answers are deliberate rather
+That is twenty-four syscalls. Two of the `-ENOSYS` answers are deliberate rather
 than merely pending: `rt_sigprocmask` (and `rt_sigaction`), which `_Fork`,
 `fork`, `raise` and `abort` call and whose result they ignore — there are no
 handlers, so there is no mask to keep — and `pipe2`, which is what stops
 `posix_spawn` short of `__clone` (see "Linux traps that deliberately remain").
+Mapping `dup`, `dup3` and `fcntl` did not move that: `posix_spawn` and `system`
+still stop at `pipe2`, and `__clone`'s raw trap is still right behind it.
+
+It did move one other caller. `aio_read`, `aio_write` and `aio_fsync` (and
+`lio_listio` through them) probe their descriptor with `fcntl(fd, F_GETFD)`
+before starting a worker thread. While `fcntl` answered `-ENOSYS` they stopped
+there; now that `F_GETFD` is served, on an open descriptor they go on to
+`pthread_create` and so to `__clone`'s `svc`. The outcome is the one described
+under "What happens when `clone.s` traps": `EAGAIN`, and `libc.threaded` left
+set. **Known and still open**, with the rest of that section.
+
+The port keeps no list of `fcntl` commands and checks nothing before a `dup3`:
+VFS owns the errnos and their precedence. `VFS_FCNTL` looks the descriptor up
+first, so one that is not open is `EBADF` whatever the command. It serves
+`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD` and `F_GETFL`; on an open
+descriptor every other command, `F_SETFL` and the file locks included, is
+`EINVAL`, which is what musl's `F_DUPFD_CLOEXEC` and `F_GETOWN` fallbacks expect
+of an old kernel. `VFS_DUP` always names its target:
+one outside the descriptor row, any negative number included, is `EBADF`, and
+one equal to the source is `EINVAL`. `_syscall.c` pins `O_CLOEXEC`,
+`FD_CLOEXEC` and the five served commands against `<fcntl.h>` with
+`_Static_assert`s, since they travel untranslated.
 
 `execve` refuses a relative path itself because PM would not: PM reads a name
 without a leading `/` as a **boot-module name**, so `execve("worker", …)` passed
@@ -259,7 +289,7 @@ flush completed that did not.
 ## Linux dependency inventory (re-derived against v1.2.6)
 
 musl references **341 distinct `SYS_*` numbers** across 297 call sites. The port
-implements twenty-one (the table above). That is viable only because of what the
+implements twenty-four (the table above). That is viable only because of what the
 startup path does *not* do — each of the following was re-read in the v1.2.6 source, not assumed:
 
 | Fact | Consequence |
@@ -273,15 +303,16 @@ startup path does *not* do — each of the following was re-read in the v1.2.6 s
 
 Tiers of what remains, roughly by distance:
 
-- **Done:** file I/O (`openat`, `read`, `readv`, `close`, `lseek`), memory
-  (`brk`, `mmap`, `munmap`) and processes (`getpid`, `getppid`, `clone` as
+- **Done:** file I/O (`openat`, `read`, `readv`, `close`, `lseek`),
+  descriptors (`dup`, `dup2` through `dup3`, `fcntl` for the commands above),
+  memory (`brk`, `mmap`, `munmap`) and processes (`getpid`, `getppid`, `clone` as
   fork, `execve`, `wait4`, `kill`, `tkill`).
-- **Needs a server request first:** `pipe2` and `dup3` (and with `pipe2`,
-  `posix_spawn`, `system` and `popen` — but see the `__clone` warning under
-  "Linux traps that deliberately remain"), `fstat` and the rest of the
-  metadata calls, `fcntl`, a working directory (`chdir`, `getcwd`, relative
-  paths). These are referenced by code that links today; they simply answer
-  `-ENOSYS`.
+- **Needs a server request first:** `pipe2` (and with it `posix_spawn`,
+  `system` and `popen` — but see the `__clone` warning under "Linux traps that
+  deliberately remain"), `fstat` and the rest of the metadata calls, a working
+  directory (`chdir`, `getcwd`, relative paths). These are referenced by code
+  that links today; they simply answer `-ENOSYS`. `F_SETFL` and the file locks
+  belong here too, but as `fcntl` commands they answer `EINVAL` (see above).
 - **Needs kernel work:** `mprotect` and file-backed or fixed `mmap`, `futex`
   and thread-creating `clone` (no threads yet), signal delivery
   (`rt_sigaction`, `rt_sigprocmask` and friends — minix.rs signals take their
@@ -293,7 +324,8 @@ Tiers of what remains, roughly by distance:
   all of them fail with `-ENOSYS` from the port's `default:` arm. The
   exceptions are the ones that do not go through the port at all: `clone()`
   (`src/linux/clone.c`) calls `__clone` and fails with `errno` 209, and
-  `src/aio` starts its worker with `pthread_create`, which fails with `EAGAIN`
+  `src/aio`, on an open descriptor, starts its worker with `pthread_create`,
+  which fails with `EAGAIN`
   — see "Linux traps that deliberately remain".
 
 ## The ELF brand

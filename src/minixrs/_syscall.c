@@ -6,11 +6,13 @@
  * MINIX-style message round-trip to a user-space server.
  *
  * The mapped set is deliberately small: enough for a C program to print, open
- * and read a file, seek in it, malloc, and make, replace, signal and collect
- * processes. Each arm is a translation onto a server request:
+ * and read a file, seek in it, duplicate and flag its descriptors, malloc, and
+ * make, replace, signal and collect processes. Each arm is a translation onto a server request:
  *
  *   writev, write, read, readv   VFS_WRITE / VFS_READ, one per buffer
  *   openat, close, lseek         VFS_OPEN / VFS_CLOSE / VFS_LSEEK
+ *   dup3                         VFS_DUP (dup2 arrives as dup3 with flags 0)
+ *   fcntl, dup                   VFS_FCNTL (dup is F_DUPFD with argument 0)
  *   brk, mmap, munmap            VM_BRK / VM_MMAP / VM_MUNMAP
  *   exit, exit_group             PM_EXIT
  *   getpid, getppid              PM_GETPID (one request answers both)
@@ -26,7 +28,9 @@
  * signal mask to change, since no handler can be installed. It has no case
  * because it needs none, not because it was overlooked. rt_sigaction likewise:
  * abort resets SIGABRT's disposition with it and ignores the answer, and the
- * default disposition is the only one there is.
+ * default disposition is the only one there is. pipe2 is still among them
+ * too, and posix_spawn and system still stop there: __clone's raw Linux svc is
+ * right behind it (see the default arm, and MINIXRS.md).
  *
  * The facts below were re-verified against the
  * v1.2.6 source rather than assumed, since the whole wrapper set is short only
@@ -397,7 +401,7 @@ static long minixrs_openat(int dirfd, const char *path, int flags, int mode)
 	put_i32(&m, VFS_PATH_LEN_OFF, (int32_t)len);
 	/* O_LARGEFILE is a libc artefact (see the header comment) and means
 	 * nothing on LP64. Every other bit passes through, so an unsupported
-	 * one -- O_CLOEXEC, say -- still gets VFS's honest EINVAL. */
+	 * one -- O_APPEND, say -- still gets VFS's honest EINVAL. */
 	put_i32(&m, VFS_FLAGS_OFF, flags & ~O_LARGEFILE);
 
 	return call(VFS_EP, &m);
@@ -436,6 +440,77 @@ static long minixrs_lseek(int fd, long off, int whence)
 	if (rc != OK)
 		return rc;
 	return (long)get_u64(&m, VFS_POS_OFF);
+}
+
+/*
+ * The descriptor flag and the fcntl commands travel to VFS as musl's own
+ * values, untranslated (kernel-shared::fcntl holds VFS's copy), so they are
+ * pinned against <fcntl.h> here and the two cannot drift silently.
+ */
+_Static_assert(O_CLOEXEC == 02000000, "O_CLOEXEC differs from kernel-shared::fcntl");
+_Static_assert(F_DUPFD == 0, "F_DUPFD differs from kernel-shared::fcntl");
+_Static_assert(F_GETFD == 1, "F_GETFD differs from kernel-shared::fcntl");
+_Static_assert(F_SETFD == 2, "F_SETFD differs from kernel-shared::fcntl");
+_Static_assert(F_GETFL == 3, "F_GETFL differs from kernel-shared::fcntl");
+_Static_assert(F_DUPFD_CLOEXEC == 1030, "F_DUPFD_CLOEXEC differs from kernel-shared::fcntl");
+_Static_assert(FD_CLOEXEC == 1, "FD_CLOEXEC differs from kernel-shared::fcntl");
+
+/*
+ * dup3(2), as VFS_DUP -- and dup2, which has no syscall of its own on aarch64:
+ * musl issues it as dup3 with flags 0, answering old == new itself after an
+ * F_GETFD.
+ *
+ * All three arguments pass through untranslated and NOTHING is checked first:
+ * VFS owns the errnos and their precedence. The request always names its
+ * target, and no value of it is special -- a negative one (dup2(fd, -1) lands
+ * here as dup3(fd, -1, 0)) is VFS's EBADF, a target equal to the source its
+ * EINVAL. The reply's m_type is the new descriptor.
+ */
+static long minixrs_dup3(int old, int new, int flags)
+{
+	message m = { 0 };
+
+	m.m_type = VFS_DUP;
+	put_i32(&m, VFS_FD_OFF, old);
+	put_i32(&m, VFS_DUP_NEWFD_OFF, new);
+	put_i32(&m, VFS_DUP_FLAGS_OFF, flags);
+
+	return call(VFS_EP, &m);
+}
+
+/*
+ * fcntl(2), as VFS_FCNTL. cmd and arg pass through untranslated, arg widened
+ * to the payload's u64. There is no command list here: VFS looks the
+ * descriptor up first (EBADF), then answers EINVAL for a command it does not
+ * serve (F_SETFL among them today), which is what musl's F_DUPFD_CLOEXEC and
+ * F_GETOWN fallbacks expect of an old kernel. The reply's m_type is the result.
+ *
+ * Serving F_GETFD has one consequence outside this file: __aio_get_queue
+ * (src/aio/aio.c) probes the descriptor with it before starting a worker, so
+ * aio_read, aio_write and aio_fsync on an open descriptor now get as far as
+ * pthread_create, and through it __clone's raw Linux svc. That fails closed
+ * with EAGAIN, as any pthread_create does here (see MINIXRS.md).
+ */
+static long minixrs_fcntl(int fd, int cmd, unsigned long arg)
+{
+	message m = { 0 };
+
+	m.m_type = VFS_FCNTL;
+	put_i32(&m, VFS_FD_OFF, fd);
+	put_i32(&m, VFS_FCNTL_CMD_OFF, cmd);
+	put_u64(&m, VFS_FCNTL_ARG_OFF, (uint64_t)arg);
+
+	return call(VFS_EP, &m);
+}
+
+/*
+ * dup(2), as fcntl(fd, F_DUPFD, 0) -- which is how POSIX defines it, and the
+ * same message. NOT VFS_DUP: that request always names its target and has no
+ * "lowest free" value. A full descriptor row is EMFILE from VFS_FCNTL.
+ */
+static long minixrs_dup(int fd)
+{
+	return minixrs_fcntl(fd, F_DUPFD, 0);
 }
 
 /* One VM_BRK round-trip: the resulting break, or a negative errno. */
@@ -805,6 +880,15 @@ long __minixrs_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_lseek:
 		return minixrs_lseek((int)a, b, (int)c);
 
+	case SYS_dup:
+		return minixrs_dup((int)a);
+
+	case SYS_dup3:
+		return minixrs_dup3((int)a, (int)b, (int)c);
+
+	case SYS_fcntl:
+		return minixrs_fcntl((int)a, (int)b, (unsigned long)c);
+
 	case SYS_brk:
 		return minixrs_brk((uintptr_t)a);
 
@@ -859,8 +943,8 @@ long __minixrs_syscall(long n, long a, long b, long c, long d, long e, long f)
 		return -ENOTTY;
 
 	/*
-	 * Everything else: mprotect, madvise, mremap, fcntl, ppoll, futex,
-	 * fstat, pipe2, dup3, rt_sigaction... Each either has no server request
+	 * Everything else: mprotect, madvise, mremap, ppoll, futex, fstat,
+	 * pipe2, rt_sigaction... Each either has no server request
 	 * behind it yet or is one musl's callers already tolerate failing (see
 	 * the header comment for the malloc ones). -ENOSYS is the honest answer.
 	 *
