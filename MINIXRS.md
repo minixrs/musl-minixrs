@@ -55,9 +55,14 @@ rebases for free onto the next release. **The entire minix.rs footprint is:**
 | `crt/crt1.c` | The 28-byte `.note.minixrs.ident` ELF brand |
 | `src/process/aarch64/vfork.s` | **Deleted**, so the generic `src/process/vfork.c` builds instead |
 | `MINIXRS.md` | This file |
+| `.entire/settings.json`, `.entire/.gitignore` | Development tooling, not the port: the [Entire](https://entire.io) session-log config. Checkpoints go to a private repository, never to this one |
+| `.claude/settings.json` | Development tooling, not the port: the Claude Code hooks Entire installs |
 
 Nothing else. `git diff v1.2.6 --stat` should show exactly three modified files
-and one deleted file outside `src/minixrs/` and this file.
+and one deleted file outside `src/minixrs/`, this file and the three tooling
+files. Those three are not sources: no musl build rule reads them, so they
+change nothing in `libc.a` or the crt objects, and upstream has no file at
+either path for a rebase to collide with.
 
 ### Why `vfork.s` is deleted
 
